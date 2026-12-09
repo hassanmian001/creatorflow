@@ -877,6 +877,23 @@ function Write-WorkerDiagnostic {
     catch {}
 }
 
+function Get-MissingInputMessage {
+    # A render that stopped because an input file went away (moved, renamed,
+    # replaced, or its drive unplugged) is not a GPU fault: the processor would
+    # fail on it the same way. Returns a plain message naming the missing file,
+    # or '' when the failure looks like anything else.
+    param([string]$Reason)
+    $missing = @(foreach ($path in @([string]$script:Job.WatermarkPath, [string]$script:Job.AudioPath)) {
+        if (-not [string]::IsNullOrWhiteSpace($path) -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { $path }
+    })
+    if ($missing.Count -eq 0 -and $Reason -match "(?i)Error opening input file (.+?)\.?\s*(\r|\n|$)") {
+        $named = $Matches[1].Trim()
+        if (-not (Test-Path -LiteralPath $named -PathType Leaf)) { $missing = @($named) }
+    }
+    if ($missing.Count -eq 0) { return '' }
+    return "This file disappeared while the video was rendering: $($missing -join '; '). It was there when the render started, so it was probably moved, renamed or replaced, or its drive was disconnected. Put it back and press Resume; the finished segments are kept."
+}
+
 try {
     # Job files are written as UTF-8 without a BOM. Windows PowerShell 5 reads
     # BOM-less Get-Content input using the system ANSI code page, corrupting
@@ -978,6 +995,12 @@ try {
     $segmentDirectory = $resumeDirectory
     $processorDirectory = Join-Path $resumeDirectory 'processor'
     $gpuFailureMarker = Join-Path $resumeDirectory 'gpu-failed.txt'
+    # Versions before 1.8.14 also wrote this marker when an input file had
+    # gone missing; that marker says nothing about the GPU, so it is dropped.
+    if ((Test-Path -LiteralPath $gpuFailureMarker -PathType Leaf) -and
+        [IO.File]::ReadAllText($gpuFailureMarker) -match '(?i)No such file or directory|Error opening input') {
+        Remove-Item -LiteralPath $gpuFailureMarker -Force -ErrorAction SilentlyContinue
+    }
     if ($backend -eq 'opencl' -and (Test-Path -LiteralPath $gpuFailureMarker -PathType Leaf)) {
         $backend = 'cpu'
         $segmentDirectory = $processorDirectory
@@ -1011,6 +1034,11 @@ try {
         $completedFrames = Invoke-ParallelSegmentJobs -Jobs $plan.Jobs -CompletedFrames $plan.CompletedFrames -TotalFrames $totalFrames -Fps $fps -MaximumParallel $maximumParallel -OnTick $voiceoverTick
     }
     catch {
+        $missingInput = Get-MissingInputMessage -Reason $_.Exception.Message
+        if (-not [string]::IsNullOrWhiteSpace($missingInput)) {
+            Write-WorkerDiagnostic $missingInput
+            throw $missingInput
+        }
         if ($backend -ne 'opencl') { throw }
         $reason = $_.Exception.Message
         # Pause and Cancel end this worker with taskkill /T, which can reach the

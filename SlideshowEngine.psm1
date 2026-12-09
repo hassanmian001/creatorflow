@@ -263,6 +263,10 @@ function Read-RenderProfile {
     try {
         $profileData = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
         if ([string]$profileData.Signature -ne $Signature) { return $null }
+        # Before 1.8.14 a render whose input file went missing was taken for a
+        # GPU fault and pinned the machine to the processor. Measure it again.
+        if ([string]$profileData.Backend -eq 'cpu' -and
+            ((@($profileData.Measurements) -join "`n") -match '(?i)failed during a render:[\s\S]*(No such file or directory|Error opening input)')) { return $null }
         return $profileData
     }
     catch { return $null }
