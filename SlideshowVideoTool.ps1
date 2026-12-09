@@ -8,6 +8,7 @@ $script:AppRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $script:AppRoot 'SlideshowEngine.psm1') -Force
 Import-Module (Join-Path $script:AppRoot 'SlideshowAnalysis.psm1') -Force
 Import-Module (Join-Path $script:AppRoot 'SlideshowUpdate.psm1') -Force
+Import-Module (Join-Path $script:AppRoot 'SlideshowReports.psm1') -Force
 
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
@@ -651,6 +652,8 @@ $xaml = @'
                     <Button x:Name="CheckUpdatesButton" Style="{StaticResource ToolButtonStyle}" Content="Check for updates"/>
                     <Button x:Name="OptimizePcButton" Style="{StaticResource ToolButtonStyle}" Content="Optimize for this PC"
                             ToolTip="Measure this computer again: the next render first tests the processor and each graphics chip for a minute or two, then uses the fastest."/>
+                    <Button x:Name="SpeedReportsButton" Style="{StaticResource ToolButtonStyle}" Content="Speed reports: On"
+                            ToolTip="After each render, send this PC's hardware and render speed (never file, folder, channel or user names) so CreatorFlow can be made faster on every PC it runs on. Click to turn off."/>
                 </StackPanel>
 
                 <StackPanel Grid.Row="2" Margin="11,8,11,12">
@@ -1320,7 +1323,7 @@ $window.Add_SourceInitialized({
 $controlNames = @(
     'RootGrid', 'NavigationColumn', 'NavigationPanel', 'SettingsColumn', 'SettingsPanel', 'PlayerPanel', 'StatusPanel',
     'EncoderText', 'OpenProjectButton', 'SaveProjectButton', 'RenderHistoryButton',
-    'CheckUpdatesButton', 'OptimizePcButton', 'AppSubtitleText',
+    'CheckUpdatesButton', 'OptimizePcButton', 'SpeedReportsButton', 'AppSubtitleText',
     # Batch and Single video are two halves of one window.
     'ModeBatchButton', 'ModeBatchLabel', 'BatchCountText', 'ModeSingleButton', 'ModeSingleLabel',
     'BatchView', 'SingleView', 'BatchRailPanel', 'SingleRailPanel', 'BatchInspectorPanel',
@@ -7781,6 +7784,17 @@ function Start-UpdateCheck {
 }
 
 $CheckUpdatesButton.Add_Click({ Start-UpdateCheck -Announce $true })
+function Update-SpeedReportsButton {
+    $SpeedReportsButton.Content = if (Test-SpeedReportsEnabled -DataRoot $script:DataRoot) { 'Speed reports: On' } else { 'Speed reports: Off' }
+}
+Update-SpeedReportsButton
+$SpeedReportsButton.Add_Click({
+    $enabled = Test-SpeedReportsEnabled -DataRoot $script:DataRoot
+    Set-SpeedReportsEnabled -DataRoot $script:DataRoot -Enabled (-not $enabled)
+    Update-SpeedReportsButton
+    $StatusText.Text = if ($enabled) { 'Speed reports are off. Nothing is sent from this PC.' } else { 'Speed reports are on. Each render sends this PC''s hardware and speed, never file or channel names.' }
+    Write-ToolDiagnostic "Speed reports turned $(if ($enabled) { 'off' } else { 'on' })."
+})
 $OptimizePcButton.Add_Click({
     # Forgets this machine's measurement; the next render measures it again.
     # Done for the person after changing hardware settings Windows does not
@@ -7803,6 +7817,8 @@ $window.Add_ContentRendered({
     # Checked in the background once the window is on screen, so a slow network
     # delays nothing the person is waiting for.
     Start-UpdateCheck -Announce $false
+    # Speed reports left over from a render that ended offline.
+    Start-SpeedReportSender -DataRoot $script:DataRoot -AppRoot $script:AppRoot
     if ($script:FfmpegMissingAtLaunch) {
         $script:FfmpegMissingAtLaunch = $false
         Show-InfoMessage @'

@@ -877,6 +877,37 @@ function Write-WorkerDiagnostic {
     catch {}
 }
 
+function Submit-RenderReport {
+    # Queues this render's speed report and starts sending it. Never throws.
+    param([string]$Outcome, [string]$ErrorText = '')
+    try {
+        if ($null -eq (Get-Command Save-SpeedReport -ErrorAction SilentlyContinue)) { return }
+        $state = Get-Variable -Name ReportState -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -eq $state -or [string]::IsNullOrWhiteSpace([string]$script:Job.RenderProfilePath)) { return }
+        $dataRoot = Split-Path -Parent ([string]$script:Job.RenderProfilePath)
+        $fields = [ordered]@{}
+        foreach ($key in $state.Fields.Keys) { $fields[$key] = $state.Fields[$key] }
+        $fields.Event = $Outcome
+        if ($fields.Contains('GpuError')) { $fields.GpuError = Protect-ReportText -Text ([string]$fields.GpuError) }
+        $seconds = $state.Clock.Elapsed.TotalSeconds
+        $fields.MinutesTaken = [Math]::Round($seconds / 60.0, 2)
+        $fields.CalibrationMinutes = [Math]::Round($state.CalibrationSeconds / 60.0, 2)
+        # Speed is judged on what this run rendered, without the one-off
+        # calibration: a resumed video rendered only its remaining part.
+        $fps = [Math]::Max(1, [int]$script:Job.Timeline.Fps)
+        $renderedMinutes = ([int]$script:Job.Timeline.TotalFrames - [int]$state.StartFrames) / [double]$fps / 60.0
+        $fields.Resumed = [int]$state.StartFrames -gt 0
+        $fields.RenderedMinutes = [Math]::Round($renderedMinutes, 2)
+        $workSeconds = $seconds - $state.CalibrationSeconds
+        $fields.Speed = if ($Outcome -eq 'completed' -and $workSeconds -gt 1) { [Math]::Round($renderedMinutes * 60.0 / $workSeconds, 2) } else { 0 }
+        if ($null -ne $state.Calibration) { $fields.Calibration = $state.Calibration }
+        if (-not [string]::IsNullOrWhiteSpace($ErrorText)) { $fields.Error = Protect-ReportText -Text $ErrorText }
+        Save-SpeedReport -DataRoot $dataRoot -Fields $fields
+        Start-SpeedReportSender -DataRoot $dataRoot -AppRoot $PSScriptRoot
+    }
+    catch {}
+}
+
 function Get-MissingInputMessage {
     # A render that stopped because an input file went away (moved, renamed,
     # replaced, or its drive unplugged) is not a GPU fault: the processor would
@@ -904,6 +935,32 @@ try {
     $timeline = $script:Job.Timeline
     $totalFrames = [int]$timeline.TotalFrames
     $fps = [int]$timeline.Fps
+    # What this render's speed report says; filled in as the render goes, so
+    # a failure part-way still reports what was known by then.
+    $script:ReportState = [ordered]@{
+        Clock = [Diagnostics.Stopwatch]::StartNew()
+        CalibrationSeconds = 0.0
+        Calibration = $null
+        StartFrames = 0
+        Fields = [ordered]@{
+            Event = 'started'
+            App = ''
+            Encoder = [string]$script:Job.Encoder
+            Backend = ''
+            Device = ''
+            Lanes = 0
+            ThreadsPerLane = 0
+            GpuFellBack = $false
+            Quality = [string]$script:Job.Settings.Quality
+            Motion = if ($script:Job.Settings.PSObject.Properties['MotionQuality']) { [string]$script:Job.Settings.MotionQuality } else { '' }
+            Crossfade = (Get-JobCrossfadeSeconds) -gt 0
+            Captions = [string]$script:Job.CaptionMode
+            Fps = $fps
+            VideoMinutes = [Math]::Round($totalFrames / [double][Math]::Max(1, $fps) / 60.0, 2)
+        }
+    }
+    try { $script:ReportState.Fields.App = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'VERSION'))).Trim() } catch {}
+    try { Import-Module (Join-Path $PSScriptRoot 'SlideshowReports.psm1') -Force } catch {}
     # Shorter segments pack more evenly across the parallel render lanes and
     # make Resume finer-grained. The concat step costs the same either way.
     $segmentSeconds = if ($script:Job.PSObject.Properties['SegmentSeconds']) { [int]$script:Job.SegmentSeconds } else { 30 }
@@ -973,7 +1030,10 @@ try {
                 $signature = Get-RenderMachineSignature -Encoder ([string]$script:Job.Encoder) -FfmpegPath ([string]$script:Job.FfmpegPath) -PipelineVersion ([string]$script:Job.PipelineVersion)
                 $profileData = Read-RenderProfile -Path $script:RenderProfilePath -Signature $signature
                 if ($null -eq $profileData) {
+                    $calibrationClock = [Diagnostics.Stopwatch]::StartNew()
                     $profileData = Invoke-RenderCalibration -Signature $signature -ProcessorLanes $processorLanes -LogicalCores $logicalCores
+                    $script:ReportState.CalibrationSeconds = $calibrationClock.Elapsed.TotalSeconds
+                    $script:ReportState.Calibration = [ordered]@{ Chose = "$([string]$profileData.DeviceName), $([int]$profileData.Lanes) lanes"; Speed = $profileData.Speed; Measurements = @($profileData.Measurements) }
                     Save-RenderProfile -ProfileData $profileData
                 }
                 if ([string]$profileData.Backend -eq 'opencl' -and -not [string]::IsNullOrWhiteSpace([string]$profileData.Device)) {
@@ -1030,6 +1090,11 @@ try {
     $voiceoverTick = { Step-VoiceoverEncode -State $script:Voiceover }
 
     $plan = New-SegmentJobs -Backend $backend -Device $openClDevice -SegmentDirectory $segmentDirectory -ThreadsPerLane $threadsPerLane
+    $script:ReportState.StartFrames = [int]$plan.CompletedFrames
+    $script:ReportState.Fields.Backend = $backend
+    $script:ReportState.Fields.Device = if ($backend -eq 'opencl') { [string]$config.DeviceName } else { 'Processor' }
+    $script:ReportState.Fields.Lanes = $maximumParallel
+    $script:ReportState.Fields.ThreadsPerLane = $threadsPerLane
     try {
         $completedFrames = Invoke-ParallelSegmentJobs -Jobs $plan.Jobs -CompletedFrames $plan.CompletedFrames -TotalFrames $totalFrames -Fps $fps -MaximumParallel $maximumParallel -OnTick $voiceoverTick
     }
@@ -1060,6 +1125,12 @@ try {
         $maximumParallel = $processorLanes
         $threadsPerLane = [Math]::Max(1, [int][Math]::Floor($logicalCores / [double]$maximumParallel))
         $plan = New-SegmentJobs -Backend 'cpu' -SegmentDirectory $segmentDirectory -ThreadsPerLane $threadsPerLane
+        $script:ReportState.Fields.GpuFellBack = $true
+        $script:ReportState.Fields.GpuError = $reason
+        $script:ReportState.Fields.Backend = 'cpu'
+        $script:ReportState.Fields.Device = 'Processor'
+        $script:ReportState.Fields.Lanes = $maximumParallel
+        $script:ReportState.Fields.ThreadsPerLane = $threadsPerLane
         $completedFrames = Invoke-ParallelSegmentJobs -Jobs $plan.Jobs -CompletedFrames $plan.CompletedFrames -TotalFrames $totalFrames -Fps $fps -MaximumParallel $maximumParallel -OnTick $voiceoverTick
     }
 
@@ -1094,12 +1165,17 @@ try {
     }
     Write-WorkerProgress 100 'Final video completed.'
     if (Test-Path -LiteralPath $resumeDirectory -PathType Container) { Remove-Item -LiteralPath $resumeDirectory -Recurse -Force }
+    Submit-RenderReport -Outcome 'completed'
     exit 0
 }
 catch {
     $message = $_.Exception.ToString() + "`r`n" + $_.ScriptStackTrace
     [IO.File]::WriteAllText([string]$script:Job.ErrorPath, $message, [Text.UTF8Encoding]::new($false))
     try { Write-WorkerProgress 0 'Rendering paused. Completed segments were kept for Resume.' } catch {}
+    # Pause and Cancel end this process a moment after its FFmpeg lanes; a
+    # render being stopped on purpose is not reported as a failure.
+    $failureText = $_.Exception.Message
+    try { Start-Sleep -Seconds 2; Submit-RenderReport -Outcome 'failed' -ErrorText $failureText } catch {}
     # The voiceover's helpers outlive this process unless stopped here.
     try {
         $voiceoverState = Get-Variable -Name Voiceover -Scope Script -ValueOnly -ErrorAction SilentlyContinue

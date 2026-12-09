@@ -41,6 +41,8 @@ $appItems = @(
     'SlideshowEngine.psm1',
     'SlideshowAnalysis.psm1',
     'SlideshowUpdate.psm1',
+    'SlideshowReports.psm1',
+    'Send-SpeedReports.ps1',
     'CaptionWorker.ps1',
     'SlideshowRenderWorker.ps1',
     'SlideshowBatchWorker.ps1',
