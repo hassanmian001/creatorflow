@@ -477,6 +477,15 @@ fails partway, the render worker starts that video again on the processor by
 itself, in a separate folder, so the two renderers' segments are never joined
 into one video. The machine's profile then switches to the processor too.
 
+### How fast would a Mac be?
+
+CreatorFlow runs on Windows only. `Mac/mac-speed-test.sh` runs the same OpenCL
+kernels and filter graphs on a Mac, with Apple's VideoToolbox encoder, and
+prints the speeds beside the RTX A4000 laptop's. On the Mac, in Terminal:
+`bash mac-speed-test.sh`. The first run compiles a small FFmpeg, because the
+ready-made Mac builds checked had no OpenCL. The script holds a copy of the
+graphs, so it has to be regenerated when the render pipeline changes.
+
 ### Measured per machine
 
 The tool runs on different computers: NVIDIA, AMD or Intel graphics,
