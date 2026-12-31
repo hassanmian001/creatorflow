@@ -19,6 +19,7 @@ set -u
 export LC_ALL=C
 
 FFMPEG_COMMIT=74e4393595cf2b5857f0da925c4e0dd74ea306e5   # n9.1
+BUILD=2   # raise when the configure line changes, so Macs that ran an older copy rebuild
 ROOT="${CF_ROOT:-$HOME/creatorflow-speed-test}"
 WORK="$ROOT/work"
 REPORT="$ROOT/result.txt"
@@ -351,7 +352,7 @@ build_ffmpeg() {
         --enable-demuxer=image2,mov,wav,concat,nut --enable-muxer=mp4,wav,image2,null,nut \
         --enable-decoder=mjpeg,mpeg4,h264,aac,pcm_s16le,pcm_f64le,wrapped_avframe,rawvideo \
         --enable-encoder=mjpeg,mpeg4,aac,pcm_s16le,wrapped_avframe,rawvideo \
-        --enable-parser=h264,mpeg4video,mjpeg,aac --enable-bsf=extract_extradata \
+        --enable-parser=h264,mpeg4video,mjpeg,aac --enable-bsf=extract_extradata,h264_mp4toannexb,aac_adtstoasc \
         --enable-filter=scale,crop,split,gblur,eq,overlay,setsar,fps,format,hwupload,hwdownload,null,loop,trim,settb,setpts,program_opencl,concat,color,mergeplanes,setparams,perspective,blend,psnr,mandelbrot,noise,testsrc2,hue,anullsrc,anoisesrc,sine,amix,aresample,aformat,anull,tremolo,loudnorm \
         && make -j"$CORES" ffmpeg ffprobe ) > "$ROOT/build.log" 2>&1 || {
         tail -15 "$ROOT/build.log"
@@ -359,12 +360,12 @@ build_ffmpeg() {
     }
     mkdir -p "$ROOT/bin"
     cp "$source/ffmpeg" "$source/ffprobe" "$ROOT/bin/" || die "could not save FFmpeg."
-    printf '%s\n' "$FFMPEG_COMMIT $ENCODER" > "$ROOT/bin/built-from"
+    printf '%s\n' "$FFMPEG_COMMIT $ENCODER $BUILD" > "$ROOT/bin/built-from"
     rm -rf "$source" "$ROOT/ffmpeg.tar.gz"
 }
 FFMPEG="$ROOT/bin/ffmpeg"
 FFPROBE="$ROOT/bin/ffprobe"
-[ "$(cat "$ROOT/bin/built-from" 2>/dev/null)" = "$FFMPEG_COMMIT $ENCODER" ] || build_ffmpeg
+[ "$(cat "$ROOT/bin/built-from" 2>/dev/null)" = "$FFMPEG_COMMIT $ENCODER $BUILD" ] || build_ffmpeg
 "$FFMPEG" -hide_banner -version >/dev/null 2>&1 || die "FFmpeg does not start. Delete $ROOT and run this again."
 
 cd "$WORK" || die "could not open $WORK"
@@ -451,9 +452,9 @@ lanes_at_once() {
     if [ -n "$bad" ]; then FAILURE=$bad; return 1; fi
     SPEED=$(calc %.2f "$lanes * $frames / $FPS / ($ended - $started)")
 }
-encode_only() { # threads, output
+encode_only() { # threads, extra encoder options, output
     # shellcheck disable=SC2086
-    ff 120 "$2.log" -threads "$1" -i cpu-0.mp4 -map 0:v:0 $ENCODING -threads "$1" -an "$2"
+    ff 120 "$3.log" -threads "$1" -i cpu-0.mp4 -map 0:v:0 $ENCODING $2 -threads "$1" -an "$3"
 }
 threads_for() { local t=$((CORES / $1)); [ $t -lt 1 ] && t=1; echo $t; }
 
@@ -508,10 +509,19 @@ for LANES in 1 2 4 6 8; do
 done
 
 say "Measuring the video encoder alone ..."
-if lanes_at_once $BEST_LANES 240 encode encode_only "$(threads_for $BEST_LANES)"; then
-    row "Video encoder alone, $BEST_LANES at once" "${SPEED}x" "-"
-else
-    note "  Video encoder alone: FAILED ($FAILURE)"
+encoder_row() { # label, extra encoder options
+    if lanes_at_once $BEST_LANES 240 encode encode_only "$(threads_for $BEST_LANES)" "$2"; then
+        row "$1, $BEST_LANES at once" "${SPEED}x" "-"
+    else
+        note "  $1: FAILED ($FAILURE)"
+    fi
+}
+encoder_row "Video encoder alone" ""
+# On an M1 Pro the encoder alone was no faster than the whole render, so it is
+# the limit there. These show whether Apple's faster settings lift it.
+if [ "$ENCODER" = h264_videotoolbox ]; then
+    encoder_row "  set to favour speed" "-prio_speed 1"
+    encoder_row "  favour speed, no B-frames" "-prio_speed 1 -bf 0"
 fi
 
 # ---------------------------------------------------------------- whole video
@@ -547,6 +557,8 @@ while [ $LANE -lt $BEST_LANES ]; do
 done
 for PID in $PIDS; do wait "$PID" || WHOLE="part of the video failed"; done
 if [ -z "$WHOLE" ]; then
+    # Kept in case the join fails: it only copies streams, so this is close.
+    row "All parts of the $VIDEO_LENGTH-minute video, before joining" "$(calc %.1f "$SECONDS_LONG / ($(now) - $STARTED)")x" "-"
     INDEX=0
     while [ $INDEX -lt $SEGMENTS ]; do echo "file 'video-$INDEX.mp4'"; INDEX=$((INDEX + 1)); done > segments.txt
     ff 120 join.log -f concat -safe 0 -i segments.txt -i voice.mp4 -map 0:v:0 -map 1:a:0 -c copy -shortest -movflags +faststart whole.mp4 || WHOLE="joining failed"
